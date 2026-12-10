@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>线性层 INT8 权激活混批量化核验页</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>线性层 INT8 权激活混批 · 量化核验台</h1>
+    <p class="subtitle">
+      带掩码变长激活分片 · 半值取偶对称 INT8（峰值/127）· 不可变版本发布 · 极端样例拒收
+    </p>
+  </header>
+
+  <main class="grid">
+    <!-- 左列：工作区与分片 -->
+    <section class="card span-2">
+      <h2>① 工作区（无偏置权重）</h2>
+      <div class="row">
+        <label>权重 W（每输入通道一行，形状 [in,out]，逗号分隔/行）</label>
+        <textarea id="weightInput" rows="3">2
+3</textarea>
+        <div class="hint">单输出线性层 y=W·x，权重以列向量 <code>[[2],[3]]</code> 表示（in=2,out=1）。</div>
+        <button id="rebuildWs" class="primary">重建工作区</button>
+        <span id="wsShape" class="badge"></span>
+      </div>
+
+      <h2 class="mt">② 分片合入 / 撤回（按片号）</h2>
+      <div class="shard-controls">
+        <label>片号 <input id="shardNo" type="number" min="0" value="0" style="width:80px" /></label>
+        <label>有效词元数 <input id="validLen" type="number" min="0" value="8" style="width:90px" /></label>
+      </div>
+      <label>激活词元（每行一个词元，通道逗号分隔；补齐位可填任意脏值，仅统计前“有效词元数”行）</label>
+      <textarea id="shardTokens" rows="8"></textarea>
+      <div class="btn-row">
+        <button id="mergeBtn" class="primary">合入分片</button>
+        <button id="withdrawBtn">撤回该片号</button>
+        <button id="loadAcceptance">载入验收样例池</button>
+        <button id="loadExtreme">载入极端样例（含补齐脏值）</button>
+        <button id="loadBadNaN">载入坏分片 NaN</button>
+        <button id="loadEmpty">载入空池片</button>
+      </div>
+      <div id="mergeLog" class="log"></div>
+
+      <h3>当前分片池</h3>
+      <table id="shardTable" class="data">
+        <thead><tr><th>片号</th><th>有效词元</th><th>总词元(含补齐)</th><th>状态</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div id="peaksView" class="peaks"></div>
+    </section>
+
+    <!-- 右列：发布与推理 -->
+    <section class="card span-2">
+      <h2>③ 发布版本（选 α∈[0,1]）</h2>
+      <div class="row">
+        <label>α = <span id="alphaVal">0.50</span>
+          <input id="alpha" type="range" min="0" max="1" step="0.01" value="0.5" />
+        </label>
+        <button id="publishBtn" class="primary">发布不可变版本</button>
+      </div>
+      <div id="publishLog" class="log"></div>
+
+      <h3>已发布版本（增撤分片不改旧版）</h3>
+      <table id="versionTable" class="data">
+        <thead><tr><th>版号</th><th>α</th><th>分片</th><th>有效词元</th><th>逐通道峰值 a</th><th>缩放 s</th><th>内存增量</th></tr></thead>
+        <tbody></tbody>
+      </table>
+
+      <h2 class="mt">④ 选版号推理（变长补齐批）</h2>
+      <div class="row">
+        <label>使用版号 <input id="useVersion" type="number" min="1" value="1" style="width:80px" /></label>
+        <label>有效词元数 <input id="inferValid" type="number" min="1" value="1" style="width:90px" /></label>
+      </div>
+      <label>推理批词元（每行一个；补齐位脏值将被忽略）</label>
+      <textarea id="inferTokens" rows="3">8,1</textarea>
+      <div class="btn-row">
+        <button id="inferBtn" class="primary">运行推理</button>
+        <button id="splitTest">确定性自检（拆批/换序/改补齐）</button>
+      </div>
+      <div id="inferLog" class="log"></div>
+      <div id="inferResult"></div>
+    </section>
+
+    <!-- 验收与极端核对 -->
+    <section class="card span-full">
+      <h2>⑤ 一键核验（内置验收 + 极端不变量）</h2>
+      <div class="btn-row">
+        <button id="runAllChecks" class="primary">运行全部核验</button>
+        <span id="checkSummary" class="badge"></span>
+      </div>
+      <table id="checkTable" class="data">
+        <thead><tr><th>#</th><th>核验项</th><th>期望</th><th>实测</th><th>结论</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </main>
+
+  <footer class="foot">
+    量化：步长=峰值/127，半值取偶，整数 ∈[-127,127]，零向量取 0（不除零）；权重按输入通道独立步长，杜绝共用步长压扁小幅序列。
+  </footer>
+
+  <script type="module" src="./js/app-ui.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+{
+  "name": "int8-quant-verification",
+  "version": "1.0.0",
+  "description": "线性层 INT8 权激活混批量化核验页",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/engine.test.mjs test/ui.smoke.test.mjs",
+    "start": "node server.js"
+  }
+}
