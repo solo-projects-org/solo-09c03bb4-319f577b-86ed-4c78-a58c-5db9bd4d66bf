@@ -5,7 +5,8 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "test": "node --test test/engine.test.mjs test/ui.smoke.test.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:baseline": "node --test test/engine.test.mjs test/ui.smoke.test.mjs",
     "start": "node server.js"
   }
 }

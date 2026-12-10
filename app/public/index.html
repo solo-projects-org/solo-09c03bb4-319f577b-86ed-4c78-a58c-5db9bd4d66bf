@@ -96,6 +96,111 @@
         <tbody></tbody>
       </table>
     </section>
+
+    <!-- 低秩补偿区 -->
+    <section class="card span-full" id="compZone">
+      <h2>⑥ 低秩补偿区（冻结量化版 + 低秩旁路 xAB + 坏批剔除）</h2>
+      <p class="hint">
+        选已发版并给定正整数 r、正学习率 η 与 <code>A[in,r]</code>、<code>B[r,out]</code> 建立补偿会话；
+        会话对版本与批数据做深快照，之后工作区增撤分片/重发版<b>不改变会话</b>。
+        补偿输出 = 该版量化值 + xAB；损失 = 有效词元各维对全精度的 MSE；同步梯度下降。
+      </p>
+
+      <div class="comp-grid">
+        <div class="comp-col">
+          <h3>6.1 已发版快照与会话参数</h3>
+          <div class="row">
+            <label>版本来源
+              <select id="compVersionMode">
+                <option value="golden">内置 GSB 验收版（qW=[[1],[3]]，全精度 [1,3]，步长 0.5）</option>
+                <option value="workspace">当前工作区最新已发版（需先在 ③ 发布）</option>
+                <option value="custom">自定义量化版（下方矩阵）</option>
+              </select>
+            </label>
+          </div>
+          <div id="compCustomVersion" class="comp-custom">
+            <label>量化码 qW（每输入通道一行，形状 [in,out]）
+              <textarea id="compQw" rows="2">1
+3</textarea>
+            </label>
+            <label>发版量化步长 qScale <input id="compQScale" type="number" step="any" value="0.5" style="width:110px" /></label>
+            <label>全精度权重 Wfp（[in,out]；单输出可写列向量）
+              <textarea id="compWfp" rows="2">1
+3</textarea>
+            </label>
+          </div>
+          <div class="shard-controls">
+            <label>秩 r（正整数）<input id="compR" type="number" min="1" step="1" value="1" style="width:90px" /></label>
+            <label>学习率 η（正数）<input id="compEta" type="number" min="0" step="any" value="0.005" style="width:110px" /></label>
+          </div>
+          <label>A[in,r]（逗号分隔列/行，每行一个输入通道）
+            <textarea id="compA" rows="2">1
+1</textarea>
+          </label>
+          <label>B[r,out]
+            <textarea id="compB" rows="1">0.1</textarea>
+          </label>
+          <div class="btn-row">
+            <button id="compCreateSession" class="primary">建立补偿会话（快照版本）</button>
+            <span id="compSessionBadge" class="badge">未建会话</span>
+          </div>
+          <div id="compSessionLog" class="log"></div>
+
+          <h3>6.2 按批号收 / 撤标有效长的批（略补齐行）</h3>
+          <div class="shard-controls">
+            <label>批号 <input id="compBatchNo" type="number" step="1" value="10" style="width:100px" /></label>
+            <label>有效词元数 <input id="compValidLen" type="number" min="1" step="1" value="1" style="width:100px" /></label>
+          </div>
+          <label>批词元（每行一个词元，通道逗号分隔；前“有效词元数”行有效，其余为补齐脏行，一律掩码）
+            <textarea id="compTokens" rows="3">10,1</textarea>
+          </label>
+          <div class="btn-row">
+            <button id="compCollect" class="primary">收批（按批号）</button>
+            <button id="compWithdrawNo">撤回该批号</button>
+            <button id="compWithdrawLast">撤末批</button>
+            <button id="compLoadGoldenBatches">载入 GSB 三批输入</button>
+          </div>
+          <div id="compBatchLog" class="log"></div>
+          <table id="compBatchTable" class="data">
+            <thead><tr><th>批号</th><th>有效长</th><th>总行(含补齐)</th><th>状态</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+
+        <div class="comp-col">
+          <h3>6.3 同步梯度下降 / 回退步号</h3>
+          <div class="shard-controls">
+            <label>跑步数（正整数）<input id="compSteps" type="number" min="1" step="1" value="3" style="width:100px" /></label>
+            <button id="compTrain" class="primary">跑 N 步</button>
+          </div>
+          <div class="shard-controls">
+            <label>退至 s∈[0,S] <input id="compRollbackS" type="number" min="0" step="1" value="0" style="width:100px" /></label>
+            <button id="compRollback">退至该步</button>
+          </div>
+          <div id="compTrainLog" class="log"></div>
+          <table id="compStepTable" class="data">
+            <thead><tr><th>步号</th><th>有效数</th><th>批数</th><th>损失 MSE</th><th>最大残差</th><th>补齐批最大差</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <h4 class="comp-sub">补齐批补偿前后值（最近一步）</h4>
+          <div id="compPaddedView" class="comp-padded">尚未训练。</div>
+
+          <h3>6.4 测试词元</h3>
+          <div class="shard-controls">
+            <label>词元 x（逗号分隔，长度=in）<input id="compEvalToken" type="text" value="10,1" style="width:200px" /></label>
+            <button id="compEval" class="primary">测试 [10,1]</button>
+          </div>
+          <div id="compEvalResult"></div>
+
+          <h3>6.5 任务书 GSB 验收轨迹（一键）</h3>
+          <div class="btn-row">
+            <button id="compRunGolden" class="primary">一键执行：收三批→跑1步→撤末批→退0步→跑3步→测[10,1]</button>
+            <span id="compGoldenBadge" class="badge"></span>
+          </div>
+          <div id="compGoldenLog" class="log"></div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="foot">

@@ -1,5 +1,12 @@
 // app-ui.js — 量化核验页前端控制器
 import { Workspace } from "./workspace.js";
+import { CompensationSession } from "./compensation.js";
+import {
+  runGsbGoldenTrace,
+  buildGoldenVersion,
+  buildStressScenario,
+  GSB_GOLDEN,
+} from "./compensation-fixture.js";
 import {
   DEMO_ALPHA,
   DEMO_X,
@@ -331,6 +338,119 @@ async function runAllChecks() {
   add("128×128/256片/512词元内存增量", "≤ 64 MiB",
     `${fmt(vbig.mib, 4)} MiB`, vbig.mib <= 64 && vbig.shardCount === 256 && vbig.validCount === 512);
 
+  // 8. 低秩补偿区：GSB 轨迹拒收/撤回/回退
+  const g = runGsbGoldenTrace();
+  const rejDup = g.collectResults.find((c) => String(c.spec).includes("重号"));
+  const rejBig = g.collectResults.find((c) => c.spec === "[1e9,1]");
+  add(
+    "补偿区：重号/越界拒收且保原状",
+    "双[8,1] 与 [1e9,1] 均拒收，在库仅批10",
+    `重号ok=${rejDup && rejDup.ok} 越界ok=${rejBig && rejBig.ok} 在库=[${g.batchesAfter.join(",")}]`,
+    !!rejDup && rejDup.ok === false && !!rejBig && rejBig.ok === false &&
+      g.batchesAfter.length === 1 && g.batchesAfter[0] === 10,
+  );
+  add(
+    "补偿区：撤末批=批8，退0步恢复给定 A/B",
+    "withdraw no=8；s=0；B=0.1，A=[[1],[1]]",
+    `撤=${g.withdrawn.no} 退=${g.rollback.step} B=${g.rollback.B[0][0]} A0=${g.rollback.A[0][0]} A1=${g.rollback.A[1][0]}`,
+    g.withdrawn.ok && g.withdrawn.no === 8 && g.rollback.step === 0 &&
+      Math.abs(g.rollback.B[0][0] - 0.1) < 1e-15 &&
+      Math.abs(g.rollback.A[0][0] - 1) < 1e-15 && Math.abs(g.rollback.A[1][0] - 1) < 1e-15,
+  );
+  const g2 = runGsbGoldenTrace();
+  add(
+    "补偿区：GSB 轨迹两次执行逐位一致",
+    "Δeval=0 且 Δloss=0",
+    `Δeval=${Math.abs(g2.evalValue - g.evalValue)} Δloss=${Math.abs(g2.loss - g.loss)}`,
+    g2.evalValue === g.evalValue && g2.loss === g.loss,
+  );
+
+  // 9. 补偿区：拆批/换序/改补齐 的有效词元输出差 ≤ 1e-9
+  {
+    const ver = buildGoldenVersion();
+    const toks = [[10, 1], [8, 1], [6, 2], [4, 3]];
+    const mk = (mode) => {
+      const s = new CompensationSession(ver, { r: 1, eta: 0.005, A: [[1], [1]], B: [[0.1]] });
+      if (mode === "single") {
+        s.collectBatch(0, { tokens: [...toks, [NaN, NaN], [1e308, -1e308]], validLen: 4 });
+      } else if (mode === "split") {
+        s.collectBatch(0, { tokens: [toks[0], toks[1]], validLen: 2 });
+        s.collectBatch(1, { tokens: [toks[2], toks[3]], validLen: 2 });
+      } else if (mode === "reorder") {
+        s.collectBatch(0, { tokens: [toks[3], toks[1], toks[0], toks[2]], validLen: 4 });
+      } else {
+        s.collectBatch(0, { tokens: [...toks, [0, 0], [999, -999]], validLen: 4 });
+      }
+      s.runSteps(3);
+      return s;
+    };
+    const sRef = mk("single");
+    const sSplit = mk("split");
+    const sPad = mk("pad");
+    const sOrder = mk("reorder");
+    let dd = 0;
+    for (const x of toks) {
+      const a = sRef.predict(x);
+      const b = sSplit.predict(x);
+      const c = sPad.predict(x);
+      dd = Math.max(dd, Math.abs(a - b), Math.abs(a - c));
+    }
+    // 换序只改变浮点累加顺序，轨迹差异应在 1e-9 内
+    const orderMap = [[3], [1], [0], [2]];
+    for (const [i] of orderMap) {
+      const a = sRef.predict(toks[i]);
+      const b = sOrder.predict(toks[i]);
+      dd = Math.max(dd, Math.abs(a - b));
+    }
+    add("补偿区：拆合/乱序/换补齐差 ≤ 1e-9", "最大差 ≤ 1e-9", `maxDiff=${fmt(dd, 12)}`, dd <= 1e-9);
+  }
+
+  // 10. 补偿区：撤批 + 退步重放差 ≤ 1e-12
+  {
+    const sA = new CompensationSession(buildGoldenVersion(), { r: 1, eta: 0.005, A: [[1], [1]], B: [[0.1]] });
+    sA.collectBatch(10, { tokens: [[10, 1]], validLen: 1 });
+    sA.collectBatch(8, { tokens: [[8, 1]], validLen: 1 });
+    sA.runSteps(2);
+    sA.withdrawBatch(8);
+    sA.rollback(0);
+    const replay = sA.runSteps(3); // 仅批10，从初值
+    const sB = new CompensationSession(buildGoldenVersion(), { r: 1, eta: 0.005, A: [[1], [1]], B: [[0.1]] });
+    sB.collectBatch(10, { tokens: [[10, 1]], validLen: 1 });
+    const fresh = sB.runSteps(3);
+    let rd = 0;
+    for (let i = 0; i < 3; i++) rd = Math.max(rd, Math.abs(replay[i].loss - fresh[i].loss));
+    rd = Math.max(rd, Math.abs(sA.predict([10, 1]) - sB.predict([10, 1])));
+    add("补偿区：撤批后退0步重放与全新会话差 ≤ 1e-12", "最大差 ≤ 1e-12", `maxDiff=${fmt(rd, 13)}`, rd <= 1e-12);
+  }
+
+  // 11. 补偿区：非法建会话/空库训练全部拒收
+  {
+    const v = buildGoldenVersion();
+    const bad = [];
+    const tryNew = (cfg) => { try { new CompensationSession(v, cfg); return false; } catch { return true; } };
+    bad.push(tryNew({ r: 0, eta: 0.005, A: [[1], [1]], B: [[0.1]] }));
+    bad.push(tryNew({ r: 1, eta: 0, A: [[1], [1]], B: [[0.1]] }));
+    bad.push(tryNew({ r: 1, eta: -0.01, A: [[1], [1]], B: [[0.1]] }));
+    bad.push(tryNew({ r: 2, eta: 0.005, A: [[1], [1]], B: [[0.1]] })); // A 形状不匹配 r
+    const empty = new CompensationSession(v, { r: 1, eta: 0.005, A: [[1], [1]], B: [[0.1]] });
+    let emptyTrainRej = false;
+    try { empty.runSteps(1); } catch { emptyTrainRej = true; }
+    const allRej = bad.every(Boolean) && emptyTrainRej;
+    add("补偿区：r/η/形状非法与空库训练均拒收", "全部抛错且不改态", `非法配置拒收=${bad.filter(Boolean).length}/${bad.length}，空库训练拒收=${emptyTrainRej}`, allRej);
+  }
+
+  // 12. 补偿区：64×64 / r=8 / 64批 / 512有效+512补齐 / 64步 资源约束
+  {
+    const st = buildStressScenario();
+    const t0 = Date.now();
+    const logs = st.session.runSteps(st.steps);
+    const ms = Date.now() - t0;
+    const mib = st.session.memoryMib;
+    add("补偿区：64×64 r=8 64批 512+512 跑64步", "内存增 ≤ 32 MiB，耗时有界(<15s)",
+      `有效=${st.counts.validTotal} 补齐=${st.counts.padTotal} 步=${logs.length} 估算=${fmt(mib, 3)}MiB 耗时=${ms}ms`,
+      logs.length === 64 && st.counts.validTotal === 512 && st.counts.padTotal === 512 && mib <= 32 && ms < 15000);
+  }
+
   // 渲染
   const tbody = $("checkTable").querySelector("tbody");
   tbody.innerHTML = "";
@@ -378,6 +498,252 @@ function loadEmpty() {
   setLog($("mergeLog"), logLine("warn", "已载入空池片（validLen=0），合入应被拒收"));
 }
 
+// ---------- 低秩补偿区（⑥） ----------
+let compSession = null;
+
+function compAppendLog(el, kind, msg) {
+  const line = `<span class="${kind}">${msg}</span>`;
+  el.innerHTML = el.innerHTML ? `${el.innerHTML}\n${line}` : line;
+}
+
+function compSetBadge(el, text, ok) {
+  el.textContent = text;
+  el.className = "badge " + (ok === true ? "ok" : ok === false ? "bad" : "");
+}
+
+function renderCompBatches() {
+  const tbody = $("compBatchTable").querySelector("tbody");
+  tbody.innerHTML = "";
+  if (!compSession) return;
+  const list = [...compSession.batches.values()].sort((a, b) => a.no - b.no);
+  for (const b of list) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="num">${b.no}</td><td class="num">${b.validLen}</td>
+      <td class="num">${b.totalRows}</td><td><span class="pill pass">已收批</span></td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+function renderCompSteps() {
+  const tbody = $("compStepTable").querySelector("tbody");
+  tbody.innerHTML = "";
+  if (!compSession) return;
+  for (const l of compSession.logs) {
+    const tr = document.createElement("tr");
+    const pd = l.padded ? fmt(l.padded.maxDiff, 8) : "—";
+    tr.innerHTML = `<td class="num">#${l.step}</td><td class="num">${l.validCount}</td>
+      <td class="num">${l.batchCount}</td><td class="num">${fmt(l.loss, 9)}</td>
+      <td class="num">${fmt(l.maxErr, 8)}</td><td class="num">${pd}</td>`;
+    tbody.appendChild(tr);
+  }
+  const last = compSession.logs[compSession.logs.length - 1];
+  renderCompPadded(last);
+}
+
+function renderCompPadded(record) {
+  const host = $("compPaddedView");
+  if (!record || !record.padded) {
+    host.textContent = "尚无补齐批展示（训练后在此显示补偿前后值与最大差）。";
+    return;
+  }
+  const p = record.padded;
+  let html = `批 ${p.batchNo}：有效 ${p.validLen} / 总行 ${p.totalRows} · 补偿前后最大差 <b class="pass">${fmt(p.maxDiff, 10)}</b>\n`;
+  html += `<table><thead><tr><th>有效词元</th><th>补偿前 yq（该版量化值）</th><th>补偿后 yComp</th><th>|yComp-yq| 最大维差</th></tr></thead><tbody>`;
+  for (const row of p.rows) {
+    html += `<tr><td>#${row.index}</td><td>${fmtArr(row.yq, 8)}</td><td>${fmtArr(row.yComp, 8)}</td><td>${fmt(row.diff, 8)}</td></tr>`;
+  }
+  html += `</tbody></table>`;
+  host.innerHTML = html;
+}
+
+function renderCompEval(ev) {
+  const host = $("compEvalResult");
+  if (!ev) {
+    host.innerHTML = "";
+    return;
+  }
+  const r = ev.results[0];
+  host.innerHTML = `<div class="comp-kv">
+    <div class="k">词元 x</div><div class="v">${fmtArr(r.x, 6)}</div>
+    <div class="k">该版量化值 yq</div><div class="v">${fmtArr(r.yq, 8)}</div>
+    <div class="k">低秩旁路 xAB</div><div class="v">${fmtArr(r.yab, 8)}</div>
+    <div class="k">补偿后 yComp</div><div class="v pass">${fmtArr(r.yComp, 8)}</div>
+    <div class="k">全精度 yfp</div><div class="v">${fmtArr(r.yfp, 8)}</div>
+    <div class="k">绝对误差</div><div class="v">${fmtArr(r.absErr, 8)}</div>
+  </div>`;
+}
+
+function createCompSessionFromForm({ quiet = false } = {}) {
+  try {
+    const mode = $("compVersionMode").value;
+    let version;
+    if (mode === "golden") {
+      version = buildGoldenVersion();
+    } else if (mode === "workspace") {
+      if (!workspace || workspace.versions.length === 0) {
+        throw new Error("工作区还没有已发版，请先在 ③ 发布一个版本");
+      }
+      version = workspace.latestVersion;
+    } else {
+      const qW = parseMatrix($("compQw").value);
+      const Wfp = parseMatrix($("compWfp").value);
+      const qScale = Number($("compQScale").value);
+      if (!Number.isFinite(qScale) || qScale < 0) throw new Error("qScale 必须是非负数字");
+      version = {
+        version: 1, inDim: qW.length, outDim: qW[0].length,
+        qW, qScale, Wfp, label: "自定义量化版",
+      };
+    }
+    const r = Number($("compR").value);
+    const eta = Number($("compEta").value);
+    const A = parseMatrix($("compA").value);
+    const B = parseMatrix($("compB").value);
+    compSession = new CompensationSession(version, { r, eta, A, B });
+    compSetBadge($("compSessionBadge"), `会话已建 · ${compSession.version.label} · r=${r} η=${eta}`, true);
+    renderCompBatches();
+    renderCompSteps();
+    if (!quiet) compAppendLog($("compSessionLog"), "ok",
+      `✔ 会话 ${compSession.id} 已对版本 ${compSession.version.label} 深快照（in=${compSession.version.inDim}, out=${compSession.version.outDim}）；工作区后续变动不改会话`);
+    return compSession;
+  } catch (e) {
+    compSetBadge($("compSessionBadge"), "建会话被拒收", false);
+    compAppendLog($("compSessionLog"), "err", `✘ ${e.message}（现态不变）`);
+    return null;
+  }
+}
+
+function doCompCollect() {
+  const s = compSession || createCompSessionFromForm();
+  if (!s) return;
+  try {
+    const no = Number($("compBatchNo").value);
+    const validLen = Number($("compValidLen").value);
+    const tokens = parseTokens($("compTokens").value);
+    const r = s.collectBatch(no, { tokens, validLen });
+    if (r.ok) {
+      compAppendLog($("compBatchLog"), "ok",
+        `✔ 收批成功：批号 ${no}，有效 ${validLen} / 总行 ${tokens.length}（补齐脏行已掩码）`);
+    } else {
+      compAppendLog($("compBatchLog"), "err", `✘ 收批拒收（现态不变）：${r.reason}`);
+    }
+    renderCompBatches();
+  } catch (e) {
+    compAppendLog($("compBatchLog"), "err", `✘ 解析/收批失败：${e.message}`);
+  }
+}
+
+function doCompWithdrawNo() {
+  if (!compSession) return compAppendLog($("compBatchLog"), "warn", "请先建立会话");
+  const no = Number($("compBatchNo").value);
+  const r = compSession.withdrawBatch(no);
+  compAppendLog($("compBatchLog"), r.ok ? "warn" : "err",
+    r.ok ? `↩ 已撤回批号 ${no}` : `✘ 撤回失败：${r.reason}`);
+  renderCompBatches();
+}
+
+function doCompWithdrawLast() {
+  if (!compSession) return compAppendLog($("compBatchLog"), "warn", "请先建立会话");
+  const r = compSession.withdrawLastBatch();
+  compAppendLog($("compBatchLog"), r.ok ? "warn" : "err",
+    r.ok ? `↩ 已撤末批（批号 ${r.no}）` : `✘ 撤末批失败：${r.reason}`);
+  renderCompBatches();
+}
+
+function doCompTrain() {
+  const s = compSession || createCompSessionFromForm();
+  if (!s) return;
+  try {
+    const n = Number($("compSteps").value);
+    const res = s.runSteps(n);
+    const last = res.last;
+    compAppendLog($("compTrainLog"), "ok",
+      `✔ 同步梯度下降 ${n} 步完成：末步 #${last.step} 有效数=${last.validCount} 损失=${fmt(last.loss, 10)} 补齐批最大差=${last.padded ? fmt(last.padded.maxDiff, 8) : "—"}`);
+    renderCompSteps();
+  } catch (e) {
+    compAppendLog($("compTrainLog"), "err", `✘ 训练拒收：${e.message}（现态不变）`);
+  }
+}
+
+function doCompRollback() {
+  if (!compSession) return compAppendLog($("compTrainLog"), "warn", "请先建立会话");
+  try {
+    const s = Number($("compRollbackS").value);
+    const r = compSession.rollback(s);
+    compAppendLog($("compTrainLog"), "warn", `↩ 已退至步 s=${r.step}（A/B 恢复检查点；S=${compSession.S}）`);
+    renderCompSteps();
+  } catch (e) {
+    compAppendLog($("compTrainLog"), "err", `✘ 回退拒收：${e.message}`);
+  }
+}
+
+function doCompEval() {
+  if (!compSession) return;
+  try {
+    const x = $("compEvalToken").value.split(/[，,\s]+/).filter(Boolean).map(Number);
+    if (x.some((v) => !Number.isFinite(v))) throw new Error("词元含非法数字");
+    const ev = compSession.evaluate([x], 1);
+    renderCompEval(ev);
+    compAppendLog($("compTrainLog"), "ok",
+      `测试 [${x.join(",")}] → 补偿输出 ${fmt(ev.value, 8)}（全精度 ${fmt(ev.results[0].yfp[0], 8)}）`);
+  } catch (e) {
+    compAppendLog($("compTrainLog"), "err", `✘ 测试失败：${e.message}`);
+  }
+}
+
+function loadGoldenBatchesForm() {
+  $("compVersionMode").value = "golden";
+  $("compBatchNo").value = 10;
+  $("compValidLen").value = 1;
+  $("compTokens").value = "10,1";
+  compAppendLog($("compBatchLog"), "warn",
+    "已填入 GSB 首批 [10,1]。任务书轨迹还含 双[8,1]（重号拒收）与 [1e9,1]（越界拒收）；可点“一键执行 GSB 验收轨迹”自动跑完。");
+}
+
+// 一键执行任务书 GSB 验收轨迹（使用独立 fixture 轨迹，渲染到本面板）。
+function doCompRunGolden() {
+  try {
+    const g = runGsbGoldenTrace();
+    compSession = g.session;
+    compSetBadge($("compSessionBadge"), `GSB 轨迹会话 · ${compSession.version.label}`, true);
+    renderCompBatches();
+    // 步骤表展示最终 3 步（回退 0 之后的轨迹）
+    const tbody = $("compStepTable").querySelector("tbody");
+    tbody.innerHTML = "";
+    for (const l of compSession.logs) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="num">#${l.step}</td><td class="num">${l.validCount}</td>
+        <td class="num">${l.batchCount}</td><td class="num">${fmt(l.loss, 9)}</td>
+        <td class="num">${fmt(l.maxErr, 8)}</td><td class="num">${l.padded ? fmt(l.padded.maxDiff, 8) : "—"}</td>`;
+      tbody.appendChild(tr);
+    }
+    renderCompPadded(compSession.logs[compSession.logs.length - 1]);
+    renderCompEval(g.evalResult);
+
+    const log = $("compGoldenLog");
+    log.innerHTML = "";
+    for (const c of g.collectResults) {
+      compAppendLog(log, c.ok ? "ok" : "err",
+        `${c.ok ? "✔" : "✘"} 收批 ${c.spec}：${c.ok ? `批号 ${c.no}，有效 ${c.validLen}` : "拒收 — " + c.reason}`);
+    }
+    compAppendLog(log, "warn", `跑 1 步（{批10,批8}）末损失=${fmt(g.step1.loss, 6)}`);
+    compAppendLog(log, "warn", `撤末批 → 撤回批号 ${g.withdrawn.no}，剩批 [${g.batchesAfter.join(",")}]`);
+    compAppendLog(log, "warn", `退至 0 步，A/B 恢复初值 B=${g.rollback.B[0][0]}, A=${JSON.stringify(g.rollback.A.map((r) => r[0]))}`);
+    g.finalRun.forEach((l) => compAppendLog(log, "ok",
+      `最终第 ${l.step} 步：有效数=${l.validCount} 损失=${fmt(l.loss, 10)}`));
+    compAppendLog(log, "ok",
+      `验收对照：任务书金标准 损=${fmt(GSB_GOLDEN.expectedLoss, 6)}、测[10,1]=${fmt(GSB_GOLDEN.expectedEval, 6)}（容差 1e-5）；` +
+      `本页按题面公式独立复算 损=${fmt(g.loss, 6)}、测=${fmt(g.evalValue, 6)}`);
+
+    const dy = Math.abs(g.evalValue - GSB_GOLDEN.expectedEval);
+    const dL = Math.abs(g.loss - GSB_GOLDEN.expectedLoss);
+    compSetBadge($("compGoldenBadge"),
+      `轨迹已执行 · 与金标准 Δy=${fmt(dy, 4)} ΔL=${fmt(dL, 6)}`, null);
+  } catch (e) {
+    compSetBadge($("compGoldenBadge"), "GSB 轨迹执行失败", false);
+    compAppendLog($("compGoldenLog"), "err", `✘ ${e.message}\n${e.stack || ""}`);
+  }
+}
+
 // ---------- 事件绑定 ----------
 $("rebuildWs").addEventListener("click", rebuildWorkspace);
 $("mergeBtn").addEventListener("click", doMerge);
@@ -392,6 +758,28 @@ $("loadBadNaN").addEventListener("click", loadBadNaN);
 $("loadEmpty").addEventListener("click", loadEmpty);
 $("alpha").addEventListener("input", (e) => ($("alphaVal").textContent = Number(e.target.value).toFixed(2)));
 
+// 低秩补偿区事件
+$("compCreateSession").addEventListener("click", () => createCompSessionFromForm());
+$("compCollect").addEventListener("click", doCompCollect);
+$("compWithdrawNo").addEventListener("click", doCompWithdrawNo);
+$("compWithdrawLast").addEventListener("click", doCompWithdrawLast);
+$("compTrain").addEventListener("click", doCompTrain);
+$("compRollback").addEventListener("click", doCompRollback);
+$("compEval").addEventListener("click", doCompEval);
+$("compLoadGoldenBatches").addEventListener("click", loadGoldenBatchesForm);
+$("compRunGolden").addEventListener("click", doCompRunGolden);
+$("compVersionMode").addEventListener("change", (e) => {
+  const box = $("compCustomVersion");
+  if (box && box.style) box.style.display = e.target.value === "custom" ? "" : "none";
+});
+$("compEvalToken").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") doCompEval();
+});
+
 // 初始化
 rebuildWorkspace();
 loadAcceptance();
+renderCompBatches();
+renderCompSteps();
+const compCustomBox = $("compCustomVersion");
+if (compCustomBox && compCustomBox.style) compCustomBox.style.display = "none";
